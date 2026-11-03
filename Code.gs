@@ -1,4 +1,4 @@
-const SERVER_VERSION = "2026-11-03-a";
+const SERVER_VERSION = "2026-11-03-b";
 const RATE = 440;
 const INCOME_RATE = 440;
 const VAT = 1.18;
@@ -1149,6 +1149,14 @@ function readGefenInput(sh) {
 }
 
 // בונה מחדש את לשונית ההשוואה בקובץ של גוף אחד
+// מצב ההפרש במילים: מי חייב למי
+function gefenBalanceText(cum) {
+  const h = Math.round(Math.abs(cum) * 100) / 100;
+  if (cum > 0) return "לחיוב בית הספר: " + h + " ש׳";
+  if (cum < 0) return "לזכות בית הספר: " + h + " ש׳";
+  return "מאוזן";
+}
+
 function writePrincipalView(pss, school, actualAll) {
   const fmt = d => String(d.getDate()).padStart(2, "0") + "/" + String(d.getMonth() + 1).padStart(2, "0");
   const dayKey = d => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
@@ -1159,7 +1167,7 @@ function writePrincipalView(pss, school, actualAll) {
 
   const W = 6, out = [], monthRows = [], headRows = [], totalRows = [], summary = [];
   const nowMk = getMonthKey(new Date());
-  let cum = 0;
+  let cum = 0, closedCum = 0, lastClosed = "";
   months.forEach(mk => {
     const gm = g.filter(x => getMonthKey(x.date) === mk), am = a.filter(x => getMonthKey(x.date) === mk);
     out.push([monthLabelOf(mk), "", "", "", "", ""]); monthRows.push(out.length);
@@ -1176,9 +1184,11 @@ function writePrincipalView(pss, school, actualAll) {
     const gs = gm.reduce((t, x) => t + x.hours, 0), as = am.reduce((t, x) => t + x.hours, 0);
     const future = mk > nowMk; // חודש עתידי: רק התכנון בגפן, בלי הפרש
     if (!future) cum += as - gs;
+    if (mk < nowMk) { closedCum = cum; lastClosed = mk; }
     out.push(["סה״כ " + monthLabelOf(mk), gs, future ? "" : as, "", "", ""]); totalRows.push(out.length);
     out.push(["", "", "", "", "", ""]);
-    summary.push(future ? [monthLabelOf(mk), gs, "", "", ""] : [monthLabelOf(mk), gs, as, as - gs, cum]);
+    summary.push(future ? [monthLabelOf(mk), gs, "", "", "", ""]
+      : [monthLabelOf(mk), gs, as, as - gs, cum, mk === nowMk ? "החודש עדיין בביצוע" : gefenBalanceText(cum)]);
   });
 
   // מנקים רק את עמודות A-G (טבלת ההשוואה). אזור ההזנה I-M נשאר כמו שהוא
@@ -1186,12 +1196,17 @@ function writePrincipalView(pss, school, actualAll) {
   const num = "#,##0.##;[Red]-#,##0.##";
   sh.getRange(1, 1).setValue(school + " — שעות ליווי: דווח בגפן מול בוצע בפועל").setFontWeight("bold").setFontSize(14).setFontColor("#1a2a5e");
   sh.getRange(2, 1).setValue("עודכן: " + Utilities.formatDate(new Date(), "Asia/Jerusalem", "dd/MM/yyyy HH:mm")).setFontColor("#888888");
-  sh.getRange(4, 1, 1, 5).setValues([["חודש", "דווח בגפן", "בוצע בפועל", "הפרש בחודש", "הפרש מצטבר"]])
+  if (lastClosed) {
+    sh.getRange(3, 1).setValue("מצב נכון לסוף " + monthLabelOf(lastClosed) + " — " + gefenBalanceText(closedCum) +
+      (closedCum > 0 ? " (בוצעו ועדיין לא חויבו)" : closedCum < 0 ? " (חויבו ועדיין לא בוצעו)" : ""))
+      .setFontWeight("bold").setFontSize(12).setFontColor(closedCum > 0 ? "#0a5c2e" : closedCum < 0 ? "#c00000" : "#1a2a5e");
+  }
+  sh.getRange(4, 1, 1, 6).setValues([["חודש", "דווח בגפן", "בוצע בפועל", "הפרש בחודש", "הפרש מצטבר", "מצב"]])
     .setFontWeight("bold").setBackground("#1a2a5e").setFontColor("#ffffff");
   let row = 5;
   if (summary.length) {
     sh.getRange(row, 1, summary.length, 1).setNumberFormat("@");
-    sh.getRange(row, 1, summary.length, 5).setValues(summary);
+    sh.getRange(row, 1, summary.length, 6).setValues(summary);
     sh.getRange(row, 2, summary.length, 4).setNumberFormat(num);
     row += summary.length;
   }
@@ -1201,7 +1216,7 @@ function writePrincipalView(pss, school, actualAll) {
   sh.getRange(row, 1, 1, 5).setValues([["סה״כ עד היום", tg, ta, ta - tg, ""]]).setFontWeight("bold").setBackground("#F2F2F2");
   sh.getRange(row, 2, 1, 3).setNumberFormat(num);
   sh.getRange(row + 1, 1, 1, 2).setValues([["מתוכנן בגפן לכל השנה", plan]]).setFontWeight("bold");
-  sh.getRange(row + 2, 1).setValue("הפרש חיובי = בוצע יותר ממה שדווח בגפן. ההפרש המצטבר יקוזז בסוף השנה.").setFontColor("#888888");
+  sh.getRange(row + 2, 1).setValue("הפרש חיובי = בוצעו יותר שעות ממה שדווח בגפן, והן לחיוב בית הספר. הפרש שלילי = דווח בגפן יותר ממה שבוצע, והשעות לזכות בית הספר. ההפרש המצטבר יקוזז בסוף השנה.").setFontColor("#888888");
   row += 4;
 
   sh.getRange(row, 1).setValue("פירוט לפי תאריכים").setFontWeight("bold").setFontSize(12).setFontColor("#1a2a5e");
