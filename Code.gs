@@ -1,3 +1,4 @@
+const SERVER_VERSION = "2026-11-03-a";
 const RATE = 440;
 const INCOME_RATE = 440;
 const VAT = 1.18;
@@ -748,6 +749,27 @@ function cleanupOldMonthlyTabs() {
   return deleted;
 }
 
+// ====================================================
+// עדכון טבלאות הסיכום בלי לחסום שמירות ומחיקות:
+// הנעילה של השורות קצרה. הסיכומים רצים בנעילה נפרדת;
+// אם כבר רץ עדכון, מסמנים שצריך עוד סבב והוא ירוץ בסופו.
+// ====================================================
+function refreshSummariesSafely() {
+  const props = PropertiesService.getScriptProperties();
+  const docLock = LockService.getDocumentLock();
+  if (!docLock.tryLock(500)) { props.setProperty("summariesDirty", "1"); return; }
+  try {
+    let rounds = 0;
+    do {
+      props.deleteProperty("summariesDirty");
+      try { updateAllSummaries(); } catch (err) { console.error("updateAllSummaries failed: " + err); }
+      rounds++;
+    } while (props.getProperty("summariesDirty") === "1" && rounds < 5);
+  } finally {
+    docLock.releaseLock();
+  }
+}
+
 function doGet(e) {
   try {
     if (e.parameter && e.parameter.action === "save") {
@@ -760,34 +782,60 @@ function doGet(e) {
         hours:      parseFloat(e.parameter.hours),
         ts:         e.parameter.ts
       };
+      // נעילה: שתי שמירות בו־זמנית לא ייכתבו זו על זו
+      const lock = LockService.getScriptLock();
+      lock.waitLock(120000);
+      try {
       ensureAllSheets();
       const row = [data.id, data.instructor, data.date, data.school, data.activity, data.hours, data.ts, "active"];
       const instSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(data.instructor);
-      if (instSheet) appendWithMonthlySummary(instSheet, row, data.date);
+      // אם דיווח עם אותו מזהה כבר קיים (שליחה חוזרת) – לא לשמור שוב
+      if (instSheet && instSheet.getLastRow() >= 2) {
+        const ids = instSheet.getRange(2, 1, instSheet.getLastRow() - 1, 1).getValues();
+        if (ids.some(r => String(r[0]) === String(data.id))) {
+          return ContentService.createTextOutput(JSON.stringify({success:true,duplicate:true,version:SERVER_VERSION})).setMimeType(ContentService.MimeType.JSON);
+        }
+      }
+      if (!instSheet) throw new Error("לא נמצאה לשונית למנחה: " + data.instructor);
+      appendWithMonthlySummary(instSheet, row, data.date);
       const schoolSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(data.school);
       if (schoolSheet) appendWithMonthlySummary(schoolSheet, row, data.date);
-      updateAllSummaries();
-      return ContentService.createTextOutput(JSON.stringify({success:true})).setMimeType(ContentService.MimeType.JSON);
+      SpreadsheetApp.flush();
+      console.log("save id=" + data.id + " " + data.instructor + " " + data.date + " " + data.school + " " + data.hours);
+      } finally {
+        lock.releaseLock();
+      }
+      refreshSummariesSafely(); // מחוץ לנעילה, כדי שפעולות אחרות לא ייתקעו
+      return ContentService.createTextOutput(JSON.stringify({success:true,saved:true,version:SERVER_VERSION})).setMimeType(ContentService.MimeType.JSON);
     }
 
     if (e.parameter && e.parameter.action === "delete") {
       const id = e.parameter.id;
       const instructor = e.parameter.instructor;
       const school = e.parameter.school;
-      [instructor, school].forEach(sheetName => {
-        const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);
-        if (!sheet || sheet.getLastRow() < 2) return;
-        const rows = sheet.getDataRange().getValues();
-        for (let i = 1; i < rows.length; i++) {
-          if (rows[i][7] === "summary") continue;
-          if (String(rows[i][0]) === String(id)) {
-            sheet.deleteRow(i+1);
-            break;
-          }
+      // נעילה: כמה מחיקות ברצף לא ירוצו בו־זמנית ולא ימחקו שורה לא נכונה
+      const lock = LockService.getScriptLock();
+      lock.waitLock(120000);
+      try {
+      // מוחקים את כל השורות עם המזהה הזה, בכל לשוניות המנחים והגופים
+      // (גם אם נשמרו פעמיים, וגם אם שם הגוף השתנה)
+      const ss = SpreadsheetApp.getActiveSpreadsheet();
+      let deleted = 0;
+      ss.getSheets().forEach(sheet => {
+        if (sheet.getLastRow() < 2) return;
+        const ids = sheet.getRange(1, 1, sheet.getLastRow(), 1).getValues();
+        for (let i = ids.length - 1; i >= 1; i--) {   // מלמטה למעלה, כדי שמחיקה לא תזיז שורות שעוד לא נבדקו
+          if (String(ids[i][0]) === String(id)) { sheet.deleteRow(i + 1); deleted++; }
         }
       });
-      updateAllSummaries();
-      return ContentService.createTextOutput(JSON.stringify({success:true})).setMimeType(ContentService.MimeType.JSON);
+      console.log("delete id=" + id + " instructor=" + instructor + " deleted=" + deleted);
+      SpreadsheetApp.flush();
+      lock.releaseLock();
+      refreshSummariesSafely(); // מחוץ לנעילה, כדי שמחיקות נוספות לא ייתקעו
+      return ContentService.createTextOutput(JSON.stringify({success:true, deleted:deleted, version:SERVER_VERSION})).setMimeType(ContentService.MimeType.JSON);
+      } finally {
+        try { lock.releaseLock(); } catch (_) {}
+      }
     }
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -814,7 +862,8 @@ function doGet(e) {
     });
     return ContentService.createTextOutput(JSON.stringify({success:true,entries})).setMimeType(ContentService.MimeType.JSON);
   } catch(err) {
-    return ContentService.createTextOutput(JSON.stringify({success:false,error:err.toString()})).setMimeType(ContentService.MimeType.JSON);
+    console.error("doGet error: " + err + " | params: " + JSON.stringify(e && e.parameter));
+    return ContentService.createTextOutput(JSON.stringify({success:false,error:err.toString(),version:SERVER_VERSION})).setMimeType(ContentService.MimeType.JSON);
   }
 }
 
@@ -985,5 +1034,237 @@ function captureNote(sh, row, col, text) {
 function onOpen() {
   SpreadsheetApp.getUi().createMenu("דיווחי שעות")
     .addItem("עדכון הטבלאות", "updateAllSummaries")
+    .addItem("עדכון קבצי המנהלות (גפן מול ביצוע)", "updatePrincipalFiles")
     .addToUi();
+}
+
+
+
+// ====================================================
+// גפן מול ביצוע — קובץ נפרד לכל גוף (הקובץ הראשי לא משתנה)
+// בכל קובץ של גוף לשונית אחת, "גפן מול ביצוע":
+//   עמודות A-F — נבנות אוטומטית: סיכום חודשי, הפרש מצטבר ופירוט לפי תאריכים
+//   עמודות I-M — אורית מזינה את גפן: תאריך, משעה, עד שעה (השעות מחושבות לבד), הערה.
+//                הקוד אף פעם לא מוחק את העמודות האלה.
+// הקבצים נשמרים בתיקייה "גפן מול ביצוע – תשפ״ז" בדרייב, ומתעדכנים כל לילה
+// או מהתפריט "דיווחי שעות". הפעלה חד-פעמית: Run > setupGefen
+// ====================================================
+const GEFEN_START = "2026-09";                       // מאיזה חודש משווים
+const PRINCIPAL_SCHOOLS = SCHOOLS.filter(s => s !== "ייעוץ לחינוך ישראלי");
+const PRINCIPAL_FILE_TITLE = school => school + " – גפן מול ביצוע תשפ״ז";
+const PRINCIPAL_FOLDER = "גפן מול ביצוע – תשפ״ז";
+const GEFEN_VIEW_TAB = "גפן מול ביצוע";
+const GEFEN_OLD_INPUT_TAB = "דיווח בגפן";   // מגרסה קודמת - מועבר לעמודות I-M ונמחק
+const GIN_COL = 9, GIN_HEAD_ROW = 4;          // אזור ההזנה: I4 כותרות, נתונים מ-I5
+
+function getPrincipalFolder(props) {
+  const id = props.getProperty("principal-folder");
+  if (id) { try { const f = DriveApp.getFolderById(id); if (!f.isTrashed()) return f; } catch (err) {} }
+  const f = DriveApp.createFolder(PRINCIPAL_FOLDER);
+  props.setProperty("principal-folder", f.getId());
+  return f;
+}
+
+// מחזירה את הקובץ של הגוף, ויוצרת אותו (עם שתי הלשוניות) אם אינו קיים
+function getPrincipalSpreadsheet(school, props, folder) {
+  const key = "principal-file-" + school;
+  const id = props.getProperty(key);
+  if (id) {
+    try { if (!DriveApp.getFileById(id).isTrashed()) return SpreadsheetApp.openById(id); } catch (err) {}
+  }
+  const ss = SpreadsheetApp.create(PRINCIPAL_FILE_TITLE(school));
+  props.setProperty(key, ss.getId());
+  try { DriveApp.getFileById(ss.getId()).moveTo(folder); } catch (err) { Logger.log("move: " + err); }
+  ss.getSheets()[0].setName(GEFEN_VIEW_TAB);
+  return ss;
+}
+
+// מוודאת שיש אזור הזנה (I-M) בלשונית, ומעבירה אליו נתונים מלשונית "דיווח בגפן" הישנה
+function ensureGefenInputArea(pss) {
+  const sh = pss.getSheetByName(GEFEN_VIEW_TAB) || pss.insertSheet(GEFEN_VIEW_TAB, 0);
+  sh.setRightToLeft(true);
+  // הגדרות אזוריות של ישראל, כדי ש-08/11 ייקרא 8 בנובמבר ולא 11 באוגוסט
+  try { if (pss.getSpreadsheetLocale() !== "iw_IL") pss.setSpreadsheetLocale("iw_IL"); } catch (err) {}
+  if (sh.getRange(GIN_HEAD_ROW, GIN_COL).getValue() !== "תאריך") {
+    sh.getRange(GIN_HEAD_ROW - 1, GIN_COL).setValue("דיווח בגפן — הזנה").setFontWeight("bold").setFontSize(12).setFontColor("#1a2a5e");
+    sh.getRange(GIN_HEAD_ROW, GIN_COL, 1, 5).setValues([["תאריך", "משעה", "עד שעה", "", "הערה"]])
+      .setFontWeight("bold").setBackground("#5b6b8c").setFontColor("#ffffff");
+    sh.getRange(GIN_HEAD_ROW, GIN_COL + 3).setFormula(
+      '={"שעות";ARRAYFORMULA(IF((J5:J="")+(K5:K=""),"",ROUND((K5:K-J5:J)*24,2)))}');
+    sh.getRange(GIN_HEAD_ROW + 1, GIN_COL, 1000, 1).setNumberFormat("dd/MM/yyyy");
+    sh.getRange(GIN_HEAD_ROW + 1, GIN_COL + 1, 1000, 2).setNumberFormat("HH:mm");
+    [[8,30],[9,110],[10,75],[11,75],[12,60],[13,260]].forEach(([c, w]) => sh.setColumnWidth(c, w));
+  }
+  const old = pss.getSheetByName(GEFEN_OLD_INPUT_TAB);
+  if (old) {
+    if (old.getLastRow() > 1) {
+      const rows = old.getRange(2, 1, old.getLastRow() - 1, 5).getValues().filter(r => r[0] !== "");
+      if (rows.length) {
+        const start = gefenNextRow(sh);
+        sh.getRange(start, GIN_COL, rows.length, 3).setValues(rows.map(r => [r[0], r[1], r[2]]));
+        sh.getRange(start, GIN_COL + 4, rows.length, 1).setValues(rows.map(r => [r[4]]));
+      }
+    }
+    pss.deleteSheet(old);
+  }
+  return sh;
+}
+
+// תאריך מתא: Date, "2026-10-25" או "25/10/2026" (יום/חודש/שנה)
+function gefenDate(v) {
+  if (v instanceof Date) return new Date(v.getFullYear(), v.getMonth(), v.getDate());
+  const t = String(v).trim();
+  let m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return new Date(+m[1], +m[2] - 1, +m[3]);
+  m = t.match(/^(\d{1,2})[\/.](\d{1,2})[\/.](\d{4})$/);
+  if (m) return new Date(+m[3], +m[2] - 1, +m[1]);
+  return null;
+}
+
+// השורה הפנויה הבאה באזור ההזנה
+function gefenNextRow(sh) {
+  const last = sh.getLastRow();
+  if (last <= GIN_HEAD_ROW) return GIN_HEAD_ROW + 1;
+  const vals = sh.getRange(GIN_HEAD_ROW + 1, GIN_COL, last - GIN_HEAD_ROW, 1).getValues();
+  let r = vals.length;
+  while (r > 0 && vals[r - 1][0] === "") r--;
+  return GIN_HEAD_ROW + 1 + r;
+}
+
+// שעה מתא: אובייקט Date (שעה בגיליון) או טקסט "08:00" -> מספר שעות מחצות
+function cellHour(v) {
+  if (v instanceof Date) return v.getHours() + v.getMinutes() / 60;
+  const m = String(v).trim().match(/^(\d{1,2}):(\d{2})/);
+  return m ? +m[1] + (+m[2]) / 60 : null;
+}
+
+function readGefenInput(sh) {
+  const last = sh.getLastRow();
+  if (last <= GIN_HEAD_ROW) return [];
+  return sh.getRange(GIN_HEAD_ROW + 1, GIN_COL, last - GIN_HEAD_ROW, 5).getValues().map(r => {
+    const from = cellHour(r[1]), to = cellHour(r[2]);
+    const hours = (from != null && to != null) ? Math.round((to - from) * 100) / 100 : (parseFloat(r[3]) || 0);
+    return { date: gefenDate(r[0]), hours, note: String(r[4]).trim() };
+  }).filter(g => g.date instanceof Date && g.hours);
+}
+
+// בונה מחדש את לשונית ההשוואה בקובץ של גוף אחד
+function writePrincipalView(pss, school, actualAll) {
+  const fmt = d => String(d.getDate()).padStart(2, "0") + "/" + String(d.getMonth() + 1).padStart(2, "0");
+  const dayKey = d => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  const sh = ensureGefenInputArea(pss);
+  const g = readGefenInput(sh).filter(x => getMonthKey(x.date) >= GEFEN_START);
+  const a = actualAll.filter(x => x.school === school && getMonthKey(x.date) >= GEFEN_START);
+  const months = [...new Set([...g, ...a].map(x => getMonthKey(x.date)))].sort();
+
+  const W = 6, out = [], monthRows = [], headRows = [], totalRows = [], summary = [];
+  const nowMk = getMonthKey(new Date());
+  let cum = 0;
+  months.forEach(mk => {
+    const gm = g.filter(x => getMonthKey(x.date) === mk), am = a.filter(x => getMonthKey(x.date) === mk);
+    out.push([monthLabelOf(mk), "", "", "", "", ""]); monthRows.push(out.length);
+    out.push(["תאריך", "דווח בגפן", "בוצע בפועל", "מנחה", "פעילות", "הערה"]); headRows.push(out.length);
+    const days = [...new Set([...gm, ...am].map(x => dayKey(x.date)))].sort();
+    days.forEach(dk => {
+      const gd = gm.filter(x => dayKey(x.date) === dk), ad = am.filter(x => dayKey(x.date) === dk);
+      for (let i = 0; i < Math.max(gd.length, ad.length); i++) {
+        const gi = gd[i], ai = ad[i];
+        out.push([fmt((ai || gi).date), gi ? gi.hours : "", ai ? ai.hours : "",
+                  ai ? ai.instructor : "", ai ? ai.activity : "", gi ? gi.note : ""]);
+      }
+    });
+    const gs = gm.reduce((t, x) => t + x.hours, 0), as = am.reduce((t, x) => t + x.hours, 0);
+    const future = mk > nowMk; // חודש עתידי: רק התכנון בגפן, בלי הפרש
+    if (!future) cum += as - gs;
+    out.push(["סה״כ " + monthLabelOf(mk), gs, future ? "" : as, "", "", ""]); totalRows.push(out.length);
+    out.push(["", "", "", "", "", ""]);
+    summary.push(future ? [monthLabelOf(mk), gs, "", "", ""] : [monthLabelOf(mk), gs, as, as - gs, cum]);
+  });
+
+  // מנקים רק את עמודות A-G (טבלת ההשוואה). אזור ההזנה I-M נשאר כמו שהוא
+  sh.getRange(1, 1, Math.max(sh.getMaxRows(), 1), 7).clear();
+  const num = "#,##0.##;[Red]-#,##0.##";
+  sh.getRange(1, 1).setValue(school + " — שעות ליווי: דווח בגפן מול בוצע בפועל").setFontWeight("bold").setFontSize(14).setFontColor("#1a2a5e");
+  sh.getRange(2, 1).setValue("עודכן: " + Utilities.formatDate(new Date(), "Asia/Jerusalem", "dd/MM/yyyy HH:mm")).setFontColor("#888888");
+  sh.getRange(4, 1, 1, 5).setValues([["חודש", "דווח בגפן", "בוצע בפועל", "הפרש בחודש", "הפרש מצטבר"]])
+    .setFontWeight("bold").setBackground("#1a2a5e").setFontColor("#ffffff");
+  let row = 5;
+  if (summary.length) {
+    sh.getRange(row, 1, summary.length, 1).setNumberFormat("@");
+    sh.getRange(row, 1, summary.length, 5).setValues(summary);
+    sh.getRange(row, 2, summary.length, 4).setNumberFormat(num);
+    row += summary.length;
+  }
+  const past = summary.filter(r => r[2] !== "");
+  const tg = past.reduce((t, r) => t + r[1], 0), ta = past.reduce((t, r) => t + r[2], 0);
+  const plan = summary.reduce((t, r) => t + r[1], 0);
+  sh.getRange(row, 1, 1, 5).setValues([["סה״כ עד היום", tg, ta, ta - tg, ""]]).setFontWeight("bold").setBackground("#F2F2F2");
+  sh.getRange(row, 2, 1, 3).setNumberFormat(num);
+  sh.getRange(row + 1, 1, 1, 2).setValues([["מתוכנן בגפן לכל השנה", plan]]).setFontWeight("bold");
+  sh.getRange(row + 2, 1).setValue("הפרש חיובי = בוצע יותר ממה שדווח בגפן. ההפרש המצטבר יקוזז בסוף השנה.").setFontColor("#888888");
+  row += 4;
+
+  sh.getRange(row, 1).setValue("פירוט לפי תאריכים").setFontWeight("bold").setFontSize(12).setFontColor("#1a2a5e");
+  row += 1;
+  if (out.length) {
+    const base = row - 1;
+    sh.getRange(row, 1, out.length, W).setNumberFormat("@");
+    sh.getRange(row, 2, out.length, 2).setNumberFormat("#,##0.##");
+    sh.getRange(row, 1, out.length, W).setValues(out);
+    const style = (rows, fn) => rows.length && fn(sh.getRangeList(rows.map(r => sh.getRange(base + r, 1, 1, W).getA1Notation())));
+    style(monthRows, r => r.setBackground("#1a2a5e").setFontColor("#ffffff").setFontWeight("bold"));
+    style(headRows, r => r.setBackground("#E8EAF6").setFontColor("#1a2a5e").setFontWeight("bold"));
+    style(totalRows, r => r.setBackground("#F2F2F2").setFontWeight("bold"));
+  }
+  [[1,150],[2,90],[3,90],[4,130],[5,160],[6,220]].forEach(([c, w]) => sh.setColumnWidth(c, w));
+}
+
+// אם בגרסה קודמת נוצרה לשונית "גפן" בקובץ הראשי: מעבירה את השורות לקבצי הגופים ומוחקת אותה
+function migrateMainGefenTab(props, folder) {
+  const main = SpreadsheetApp.getActiveSpreadsheet();
+  const old = main.getSheets().filter(s => s.getName() === "גפן")[0];
+  if (!old) return;
+  if (old.getLastRow() > 1) {
+    const rows = old.getRange(2, 1, old.getLastRow() - 1, 7).getValues()
+      .filter(r => r[0] !== "" && String(r[1]).trim() && r[2] !== "" && r[3] !== "");
+    PRINCIPAL_SCHOOLS.forEach(school => {
+      const mine = rows.filter(r => String(r[1]).trim() === school);
+      if (!mine.length) return;
+      const inp = ensureGefenInputArea(getPrincipalSpreadsheet(school, props, folder));
+      const start = gefenNextRow(inp);
+      inp.getRange(start, GIN_COL, mine.length, 3).setValues(mine.map(r => [r[0], r[2], r[3]])); // תאריך, משעה, עד שעה
+      inp.getRange(start, GIN_COL + 4, mine.length, 1).setValues(mine.map(r => [r[6]]));         // הערה
+    });
+  }
+  main.deleteSheet(old);
+}
+
+// מעדכנת (ויוצרת בפעם הראשונה) את הקבצים של כל המנהלות
+function updatePrincipalFiles() {
+  const props = PropertiesService.getScriptProperties();
+  const folder = getPrincipalFolder(props);
+  try { migrateMainGefenTab(props, folder); }
+  catch (err) { Logger.log("העברת לשונית גפן ישנה נכשלה (לא קריטי): " + err); }
+  const actual = collectAllEntries().map(e => ({
+    date: toDateObj(e.date), school: e.school, hours: e.hours, instructor: e.instructor, activity: e.activity
+  })).filter(e => e.date instanceof Date);
+  PRINCIPAL_SCHOOLS.forEach(school => {
+    writePrincipalView(getPrincipalSpreadsheet(school, props, folder), school, actual);
+  });
+  Logger.log("קבצי המנהלות עודכנו. התיקייה: " + folder.getUrl());
+  try {
+    SpreadsheetApp.getUi().alert("קבצי המנהלות עודכנו.\nהם נמצאים בדרייב בתיקייה:\n" + PRINCIPAL_FOLDER);
+  } catch (err) {} // בהרצה אוטומטית אין חלון
+}
+
+function principalFilesNightly() { updatePrincipalFiles(); }
+
+// הפעלה חד-פעמית: יוצרת את התיקייה, את קבצי המנהלות ואת העדכון הלילי
+function setupGefen() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === "principalFilesNightly")
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger("principalFilesNightly").timeBased().everyDays(1).atHour(2)
+    .inTimezone("Asia/Jerusalem").create();
+  updatePrincipalFiles();
 }
