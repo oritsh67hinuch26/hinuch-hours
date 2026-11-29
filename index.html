@@ -112,7 +112,7 @@
 const SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyJe1M-ZnlYE_Ws-wzvUsEUw9ZX3lWqTNJpElzWmWEYFr4qFMd9jf34nAvWNw-XQFkd/exec";
 // ====================================================
 
-const INSTRUCTORS = ["אורית שטרית","מעיין זך","ענת דימנט","אמונה לנדאו","שרון שפירא","גליה דהן","ערן סעד"];
+const INSTRUCTORS = ["אורית שטרית","מעיין זך","ענת דימנט","אמונה לנדאו","שרון שפירא","גליה דהן","ערן סעד","הודיה פרל שילה"];
 const SCHOOLS = ["יחדיו","שבילי רעות","רמת כרמים","סלעית","שדות","עלי זהב","חטיבה א","חטיבה ב","שש שנתי","אגף חינוך באר טוביה","ייעוץ לחינוך ישראלי"];
 const ACTIVITIES = ["יום הדרכה","פגישות עבודה","אחר"];
 const RATE = 440;
@@ -138,6 +138,7 @@ const HOUR_BUDGET = {
   "ענת דימנט":   180,
   "גליה דהן":    120,
   "ערן סעד":     40,
+  "הודיה פרל שילה": null,
   "שרון שפירא":  150,
   "אמונה לנדאו": 50,
   "אורית שטרית": null
@@ -510,7 +511,7 @@ function backToNames() {
   render();
 }
 function tryLogin() {
-  const passwords = {"מעיין זך":"001","ענת דימנט":"002","אמונה לנדאו":"003","שרון שפירא":"004","גליה דהן":"005","ערן סעד":"006"};
+  const passwords = {"מעיין זך":"001","ענת דימנט":"002","אמונה לנדאו":"003","שרון שפירא":"004","גליה דהן":"005","ערן סעד":"006","הודיה פרל שילה":"007"};
   const val = document.getElementById('login-pass') ? document.getElementById('login-pass').value : '';
   if (val === passwords[state.loginSelected]) {
     state.loginError = null;
