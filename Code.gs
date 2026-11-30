@@ -1,11 +1,11 @@
-const SERVER_VERSION = "2026-11-03-b";
+const SERVER_VERSION = "2026-11-30-a";
 const RATE = 440;
 const INCOME_RATE = 440;
 const VAT = 1.18;
 const SUMMARY_SHEET = "סיכום פיננסי";
 const MONTHLY_SUMMARY_SHEET = "ריכוז חודשי";
 const YEARLY_SUMMARY_SHEET = "ריכוז שנתי";
-const INSTRUCTORS = ["אורית שטרית","מעיין זך","ענת דימנט","אמונה לנדאו","שרון שפירא","גליה דהן","ערן סעד"];
+const INSTRUCTORS = ["אורית שטרית","מעיין זך","ענת דימנט","אמונה לנדאו","שרון שפירא","גליה דהן","ערן סעד","הודיה פרל שילה"];
 const SCHOOLS = ["יחדיו","שבילי רעות","רמת כרמים","סלעית","שדות","עלי זהב","חטיבה א","חטיבה ב","שש שנתי","אגף חינוך באר טוביה","ייעוץ לחינוך ישראלי"];
 // שינויי שם של גופים: השם הישן -> השם החדש (מוחל על דיווחים מ-RENAME_START והלאה)
 const SCHOOL_RENAMES = { "תיכון באר טוביה": "שש שנתי" };
@@ -18,7 +18,8 @@ const INSTRUCTOR_RATES = {
   "אמונה לנדאו": { rate: 280, vat: true  },
   "שרון שפירא":  { rate: 280, vat: false },
   "גליה דהן":    { rate: 280, vat: false },
-  "ערן סעד":     { rate: 280, vat: false }
+  "ערן סעד":     { rate: 280, vat: false },
+  "הודיה פרל שילה": { rate: 280, vat: false }
 };
 
 // ====================================================
@@ -202,6 +203,7 @@ const INSTRUCTOR_BUDGET = {
   "שרון שפירא":  150,
   "אמונה לנדאו": 50,
   "ערן סעד":     40,
+  "הודיה פרל שילה": null,
   "אורית שטרית": null
 };
 const SCHOOL_BUDGET = {
@@ -334,9 +336,67 @@ function styleRows(sh, rowNums, firstCol, numCols, fn) {
   fn(sh.getRangeList(a1));
 }
 
+// ====================================================
+// עמודת ההערות (F) ב"ריכוז חודשי": הלשונית נבנית מחדש בכל עדכון, ולכן לפני הבנייה
+// שומרים מה שכתוב ומה שנצבע ב-F לפי "זהות" השורה (דיווח / גוף / סה״כ...) ולא לפי
+// מספר השורה, ואחרי הבנייה מחזירים כל דבר לשורה שלו גם אם השורות זזו.
+// ====================================================
+// מפתח של שורה בריכוז החודשי. a = עמודה A, id = עמודה G, mk = החודש של השורה
+function monthlyRowKey(a, id, mk) {
+  if (id) return "id:" + id;                                  // דיווח
+  const t = a instanceof Date ? "" : String(a).trim();
+  if (!t) return "b|" + mk;                                   // שורה ריקה בסוף החודש
+  if (t === "תאריך") return "h|" + mk;                        // שורת כותרות
+  const km = noteMonthKey(t);
+  if (km && km[0] !== "?") return "m|" + km;                  // כותרת חודש
+  if (t.indexOf("סה״כ ") === 0) {
+    const rest = t.slice(5);
+    const k = noteMonthKey(rest);
+    return (k && k[0] !== "?") ? "t|" + k : "s|" + mk + "|" + rest; // סה״כ חודש / סה״כ גוף
+  }
+  return "g|" + mk + "|" + t;                                 // שורת שם הגוף
+}
+// מחזירה [{key, mk}] לכל שורה, לפי ערכי A ו-G
+function monthlyRowKeys(colA, colG) {
+  let mk = "";
+  return colA.map((a, i) => {
+    const id = String(colG[i] || "").trim();
+    if (!id && !(a instanceof Date)) {
+      const k = noteMonthKey(a);
+      if (k && k[0] !== "?") { mk = k; return { key: "m|" + k, mk: k }; } // כותרת חודש
+    }
+    return { key: monthlyRowKey(a, id, mk), mk: mk };
+  });
+}
+// סוגי שורות שההערה בהן נשמרת בלשונית "הערות": דיווח ושם גוף.
+// בכל שאר השורות (כותרות, סה״כ, ריקות) הטקסט פשוט נשאר במקום.
+function monthlyKeyUsesNotes(key) { return key.indexOf("id:") === 0 || key.indexOf("g|") === 0; }
+
+// קוראת את F מהלשונית הקיימת לפני שהיא נמחקת: טקסט וכל העיצוב, לפי מפתח שורה
+function readMonthlyNotesColumn(sh) {
+  const saved = {};
+  if (!sh || sh.getLastRow() < 1) return saved;
+  const n = sh.getLastRow();
+  const colA = sh.getRange(1, 1, n, 1).getValues().map(r => r[0]);
+  const colG = sh.getRange(1, 7, n, 1).getValues().map(r => r[0]);
+  const f = sh.getRange(1, 6, n, 1);
+  const text = f.getValues(), bg = f.getBackgrounds(), fc = f.getFontColors(),
+        fw = f.getFontWeights(), fs = f.getFontStyles(), fl = f.getFontLines(),
+        ha = f.getHorizontalAlignments();
+  monthlyRowKeys(colA, colG).forEach((r, i) => {
+    if (saved[r.key]) return;
+    saved[r.key] = { text: text[i][0], bg: bg[i][0], fc: fc[i][0], fw: fw[i][0],
+                     fs: fs[i][0], fl: fl[i][0], ha: ha[i][0] };
+  });
+  return saved;
+}
+
 function updateMonthlySummary() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const entries = collectAllEntries().filter(e => getMonthKey(e.date));
+  let savedF = {};
+  try { savedF = readMonthlyNotesColumn(ss.getSheetByName(MONTHLY_SUMMARY_SHEET)); }
+  catch (err) { Logger.log("readMonthlyNotesColumn: " + err); }
 
   // ניקוי לשוניות ישנות
   const oldTab = new RegExp("^ריכוז (" + MONTH_NAMES.filter(Boolean).join("|") + ") \\d{4}$");
@@ -376,6 +436,13 @@ function updateMonthlySummary() {
     t1.push(["", "", "", "", "", "", ""]);
   });
 
+  // עמודת F: טקסט שנכתב בשורות שאינן נשמרות ב"הערות" נשאר כמו שהיה
+  const t1Keys = monthlyRowKeys(t1.map(r => r[0]), t1.map(r => r[6]));
+  t1Keys.forEach((r, i) => {
+    const old = savedF[r.key];
+    if (old && !monthlyKeyUsesNotes(r.key) && old.text !== "" && old.text != null) t1[i][5] = old.text;
+  });
+
   const sh1 = freshSheet(ss, MONTHLY_SUMMARY_SHEET, 0);
   if (t1.length) {
     // עמודת התאריך: פורמט תאריך, אבל שורות כותרת החודש נשארות טקסט (אחרת "אוקטובר 2026" הופך לתאריך)
@@ -391,6 +458,21 @@ function updateMonthlySummary() {
     styleRows(sh1, t1School, 1, W1, r => r.setBackground("#D9E1F2").setFontColor("#1a2a5e").setFontWeight("bold"));
     styleRows(sh1, t1Sub, 1, W1, r => r.setBackground("#F2F2F2").setFontWeight("bold"));
     styleRows(sh1, t1Total, 1, W1, r => r.setBackground("#1a2a5e").setFontColor("#ffffff").setFontWeight("bold"));
+    // מחזירים את הצבעים והעיצוב שאורית סימנה בעמודת F, כל אחד לשורה שלו
+    const fR = sh1.getRange(1, 6, t1.length, 1);
+    const bg = fR.getBackgrounds(), fc = fR.getFontColors(), fw = fR.getFontWeights(),
+          fs = fR.getFontStyles(), fl = fR.getFontLines(), ha = fR.getHorizontalAlignments();
+    let changed = false;
+    t1Keys.forEach((r, i) => {
+      const o = savedF[r.key];
+      if (!o) return;
+      bg[i][0] = o.bg; fc[i][0] = o.fc; fw[i][0] = o.fw; fs[i][0] = o.fs; fl[i][0] = o.fl; ha[i][0] = o.ha;
+      changed = true;
+    });
+    if (changed) {
+      fR.setBackgrounds(bg); fR.setFontColors(fc); fR.setFontWeights(fw);
+      fR.setFontStyles(fs); fR.setFontLines(fl); fR.setHorizontalAlignments(ha);
+    }
   }
   [[1,150],[2,140],[3,190],[4,70],[5,100],[6,260]].forEach(([c, w]) => sh1.setColumnWidth(c, w));
 
@@ -1023,11 +1105,9 @@ function captureNote(sh, row, col, text) {
   // ריכוז חודשי
   const id = String(sh.getRange(row, 7).getValue()).trim();
   if (id) { saveNote(mk, "", id, text); return; }       // הערה על דיווח מסוים
-  let school = String(colA[row - 1][0]).trim();
-  if (school.indexOf("סה״כ ") === 0) school = school.slice(5);
-  if (SCHOOLS.indexOf(school) < 0 && !school) return;
-  if (["תאריך"].indexOf(school) >= 0 || noteMonthKey(school)[0] !== "?") return;
-  saveNote(mk, school, "", text);                        // הערה על הגוף באותו חודש
+  const key = monthlyRowKey(colA[row - 1][0], "", mk);
+  if (key.indexOf("g|") !== 0) return;                   // כותרות / סה״כ / ריקה: הטקסט נשמר במקום בבנייה הבאה
+  saveNote(mk, key.slice(("g|" + mk + "|").length), "", text); // הערה על הגוף באותו חודש
 }
 
 // תפריט בגיליון: "דיווחי שעות" > "עדכון הטבלאות"
